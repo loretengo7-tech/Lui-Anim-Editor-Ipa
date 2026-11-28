@@ -1,0 +1,18 @@
+{
+  "name": "ANIME STUDIO Mobile",
+  "short_name": "Anime Studio Mobile",
+  "description": "Professional browser-based anime video editing: timeline, keyframes, GPU effects, smooth motion, detail restore, tracking and real export.",
+  "id": "/anime-studio-mobile/",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#050510",
+  "theme_color": "#09090b",
+  "categories": ["video", "productivity", "photo"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

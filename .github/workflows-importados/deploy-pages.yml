@@ -1,0 +1,57 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check files
+        run: |
+          echo "Repo root contains:"
+          ls -la
+          if [ ! -f site-pages.zip ]; then
+            echo "::error::FALTA site-pages.zip en la raíz del repo — subilo con Add file > Upload files"
+            exit 1
+          fi
+      - name: Unpack site
+        run: |
+          mkdir -p site
+          unzip -q site-pages.zip -d site
+          test -f site/index.html || { echo "::error::site-pages.zip no contiene index.html — seguramente subiste otro zip en vez de site-pages.zip"; exit 1; }
+          base_path="/${GITHUB_REPOSITORY#*/}"
+          grep -Fq "${base_path}/_next/" site/index.html || {
+            echo "::error::site-pages.zip debe compilarse con NEXT_PUBLIC_BASE_PATH=${base_path}"
+            exit 1
+          }
+      - name: Configure Pages (auto-enable)
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

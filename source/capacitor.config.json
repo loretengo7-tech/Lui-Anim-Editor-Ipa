@@ -1,0 +1,11 @@
+{
+  "appId": "com.animestudio.mobile",
+  "appName": "ANIME STUDIO Mobile",
+  "webDir": "dist-static",
+  "ios": {
+    "contentInset": "always"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
