@@ -28,6 +28,7 @@ jobs:
       - name: Apply the beta source on this branch
         working-directory: .
         run: |
+          git fetch --no-tags origin 73f5be4c3d4da24a4ef43e3afed488725d57321d
           git cat-file -e 73f5be4c3d4da24a4ef43e3afed488725d57321d^{commit}
           python3 - <<'PYBOOT'
           import base64, hashlib, lzma, os
