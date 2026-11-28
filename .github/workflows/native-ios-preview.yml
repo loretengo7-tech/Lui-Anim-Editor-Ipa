@@ -662,6 +662,21 @@ jobs:
           PYBOOT
           git apply --check "$RUNNER_TEMP/lui-ios-preview.patch"
           git apply "$RUNNER_TEMP/lui-ios-preview.patch"
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          smoke = Path("source/native/ios/CompositionSmoke.swift")
+          data = smoke.read_text()
+          data = data.replace(
+              "try await pictures[0].load(.segments).filter { !$0.isEmpty }",
+              "pictures[0].segments.filter { !$0.isEmpty }"
+          )
+          data = data.replace(
+              "try await audio[0].load(.segments).filter { !$0.isEmpty }",
+              "audio[0].segments.filter { !$0.isEmpty }"
+          )
+          smoke.write_text(data)
+          assert "load(.segments)" not in data, "Async segment loading remains in smoke test"
+          PYFIX
       - name: Build web editor
         env:
           NEXT_TELEMETRY_DISABLED: '1'
