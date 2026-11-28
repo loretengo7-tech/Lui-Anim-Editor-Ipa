@@ -281,7 +281,7 @@ class MediaManagerImpl implements SourceProvider {
    * drift: it is steered back with a tiny playbackRate nudge (inaudible), and
    * only a real jump (> 0.4 s: loop, scrub, clip entry) does a hard seek.
    */
-  async playAt(el: HTMLVideoElement, time: number, rate: number): Promise<boolean> {
+  async playAt(el: HTMLVideoElement, time: number, rate: number, softSync = false): Promise<boolean> {
     if (this.playPending.has(el)) return true
     // FIX ("the video restarts from the beginning"): past the source's last frame
     // the element must HOLD it. Calling play() on an ended element rewinds it to
@@ -315,7 +315,9 @@ class MediaManagerImpl implements SourceProvider {
     }
     if (el.seeking || el.readyState < 2) return true
     let want = base
-    if (Math.abs(drift) > 0.4) {
+    // Mobile preview followers are repositioned explicitly for seeks and loops.
+    // Repeated correction seeks on them drain the decoder while they are playing.
+    if (Math.abs(drift) > 0.4 && !softSync) {
       try { el.currentTime = clamped } catch { }
     } else if (Math.abs(drift) > 0.03) {
       // proportional correction, at most ±6 % (pitch-preserved, not noticeable)

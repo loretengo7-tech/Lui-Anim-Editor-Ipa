@@ -11,7 +11,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Clip, VideoClip, AudioClip, TextClip } from '@/lib/engine/types'
-import { uid, makeClipBase, makeSolidClip, makeShapeClip, makeNullClip, makeCameraClip } from '@/lib/engine/types'
+import { uid, makeClipBase, makeSolidClip, makeShapeClip, makeNullClip, makeCameraClip, addVideoTrack } from '@/lib/engine/types'
 import { useEditorStore } from '@/lib/store/editorStore'
 import { playbackEngine } from '@/lib/engine/playback'
 import { mediaManager } from '@/lib/media/mediaManager'
@@ -374,10 +374,13 @@ export function Timeline({ mobile }: { mobile?: MobileTimelineControls }) {
 
   const addTrack = (kind: 'video' | 'audio' | 'text') => {
     mutate(d => {
+      if (kind === 'video') {
+        addVideoTrack(d)
+        return
+      }
       const n = d.tracks.filter(t => t.kind === kind).length + 1
-      const track = { id: uid('track'), kind, name: `${kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : 'Text'} ${n}`, locked: false, visible: true, muted: false, height: kind === 'audio' ? 56 : kind === 'text' ? 44 : 64 }
-      if (kind === 'video') d.tracks.splice(1, 0, track)
-      else if (kind === 'text') d.tracks.unshift(track)
+      const track = { id: uid('track'), kind, name: `${kind === 'audio' ? 'Audio' : 'Text'} ${n}`, locked: false, visible: true, muted: false, height: kind === 'audio' ? 56 : 44 }
+      if (kind === 'text') d.tracks.unshift(track)
       else d.tracks.push(track)
     })
   }
@@ -455,6 +458,7 @@ export function Timeline({ mobile }: { mobile?: MobileTimelineControls }) {
           select(null)
           mediaManager.releaseClip(selClip.id)
         }} aria-label="Delete clip"><Trash2 size={14} /></button>
+        <button className="tl-btn !h-8 shrink-0" onClick={() => addTrack('video')} aria-label="Add video track"><Plus size={14} /> Video</button>
         {mobile && <button className="tl-btn !h-8 shrink-0" onClick={mobile.onOpenMarkers}><MapPin size={14} /> Markers</button>}
         <div className="w-px h-5 bg-zinc-700 mx-1" />
         <button className={`tl-btn ${snapOn ? 'text-amber-400' : ''}`} onClick={() => setSnapOn(s => !s)} aria-label="Toggle snapping"><Magnet size={14} /></button>
@@ -465,7 +469,6 @@ export function Timeline({ mobile }: { mobile?: MobileTimelineControls }) {
           return Math.max(MIN_PPS, Math.min(MAX_PPS, (sc - 120) / Math.max(2, duration)))
         })} aria-label="Fit"><Maximize size={14} /></button>
         <div className="w-px h-5 bg-zinc-700 mx-1" />
-        <button className="tl-btn" onClick={() => addTrack('video')} aria-label="Add video track"><Plus size={14} />V</button>
         <button className="tl-btn" onClick={() => addTrack('audio')} aria-label="Add audio track"><Plus size={14} />A</button>
         <button className="tl-btn" onClick={() => addTrack('text')} aria-label="Add text track"><Type size={14} /></button>
         <div className="w-px h-5 bg-zinc-700 mx-1" />

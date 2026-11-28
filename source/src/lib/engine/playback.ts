@@ -8,9 +8,10 @@
  *  - Time subscription for UI (playhead, timecode) without re-render storms
  */
 import { ofxPending, ofxPrepare } from './ofx'
-import type { ProjectDoc, VideoClip } from './types'
-import { projectDuration } from './types'
+import type { Clip, Composition, ProjectDoc, VideoClip } from './types'
+import { projectDuration, visualLayersAt } from './types'
 import { Compositor, setCompositorFps } from './compositor'
+import { evalProperty } from './keyframes'
 import { clipSourceTime, clipAverageSpeed } from './speed'
 import { audioEngine } from './audio'
 import { mediaManager, mediaTime } from '../media/mediaManager'
@@ -26,6 +27,8 @@ export interface PlaybackState {
 }
 
 type Listener = (time: number) => void
+type PreviewVideo = { clip: VideoClip; video: HTMLVideoElement }
+type PreviewSync = { clock: HTMLVideoElement | null; jumped?: boolean }
 
 class PlaybackEngine {
   compositor = new Compositor()
@@ -43,8 +46,13 @@ class PlaybackEngine {
   private activeVideos = new Set<HTMLVideoElement>()
   private nativeVideos = new Set<HTMLVideoElement>()
   private nativePreviewHost: HTMLDivElement | null = null
-  private nativePreviewVideo: HTMLVideoElement | null = null
-  private rNativeClip: VideoClip | null = null
+  private nativePreviewVideos: HTMLVideoElement[] = []
+  private previewClock: PreviewVideo | null = null
+  private rLayers: Clip[] = []
+  private rNative = false
+  private liveScale = 1
+  private slowFrames = 0
+  private lastCompositeAt = 0
   private ramPlayback = false
   private bufferingSince: number | null = null
   private statsFrames = 0
@@ -64,7 +72,7 @@ class PlaybackEngine {
     this.suspended = v
     if (v) {
       this.pause()
-      this.showNativeVideo(null)
+      this.showNativeLayers([])
     } else {
       this.lastFrameTime = 0
     }
@@ -83,11 +91,15 @@ class PlaybackEngine {
     }
     if (old && doc && old.id !== doc.id) {
       // project switch: release all media elements
-      this.showNativeVideo(null)
+      this.showNativeLayers([])
+      this.previewClock = null
       mediaManager.dispose()
       this.compositor.disposeAllTextures()
     }
-    if (!doc) this.showNativeVideo(null)
+    if (!doc) {
+      this.showNativeLayers([])
+      this.previewClock = null
+    }
   }
 
   subscribe(fn: Listener): () => void {
@@ -136,52 +148,70 @@ class PlaybackEngine {
   }
 
   attachNativePreview(host: HTMLDivElement | null) {
-    this.showNativeVideo(null)
+    this.showNativeLayers([])
     this.nativePreviewHost = isMobilePreview() ? host : null
     this.rDoc = null
   }
 
-  private showNativeVideo(video: HTMLVideoElement | null) {
+  private showNativeLayers(layers: PreviewVideo[], comp?: Composition, time = 0) {
     const host = this.nativePreviewHost
     if (!host) return
-    if (video !== this.nativePreviewVideo) {
-      this.nativePreviewVideo?.remove()
-      this.nativePreviewVideo = video
-      host.style.visibility = 'hidden'
-      if (video) {
-        Object.assign(video.style, { display: 'block', width: '100%', height: '100%', objectFit: 'contain' })
+    const videos = layers.map(layer => layer.video)
+    if (videos.length !== this.nativePreviewVideos.length || videos.some((v, i) => v !== this.nativePreviewVideos[i])) {
+      const active = new Set(videos)
+      for (const video of this.nativePreviewVideos) if (!active.has(video)) video.remove()
+      for (const [index, video] of videos.entries()) {
+        if (host.children[index] === video) continue
+        Object.assign(video.style, {
+          display: 'block', position: 'absolute', inset: '0', width: '100%', height: '100%', objectFit: 'contain',
+        })
         video.setAttribute('aria-hidden', 'true')
-        host.append(video)
+        host.insertBefore(video, host.children[index] ?? null)
       }
+      this.nativePreviewVideos = videos
     }
-    if (video && video.readyState >= 2 && !video.seeking) {
-      if (host.style.visibility !== 'visible') host.style.visibility = 'visible'
+    const visible = videos.some(video => video.readyState >= 2)
+    const visibility = visible ? 'visible' : 'hidden'
+    if (host.style.visibility !== visibility) host.style.visibility = visibility
+    if (!comp) return
+    for (const { clip, video } of layers) {
+      const local = time - clip.start
+      const x = 100 * evalProperty(clip, 'x', local) / comp.width
+      const y = -100 * evalProperty(clip, 'y', local) / comp.height
+      const scale = evalProperty(clip, 'scale', local)
+      const rotation = -evalProperty(clip, 'rotation', local)
+      const opacity = String(Math.max(0, Math.min(1, evalProperty(clip, 'opacity', local))))
+      const transform = `translate(${x}%, ${y}%) scale(${scale}) rotate(${rotation}deg)`
+      if (video.style.transform !== transform) video.style.transform = transform
+      if (video.style.opacity !== opacity) video.style.opacity = opacity
     }
   }
 
-  private nativeTimelineTime(doc: ProjectDoc): number | undefined {
-    const video = this.nativePreviewVideo
-    const clip = this.rNativeClip
+  private videoTimelineTime(doc: ProjectDoc): number | undefined {
+    const clock = this.previewClock
+    if (!clock) return
+    const { video, clip } = clock
     const time = this.state.time
     // Scrubs, edits and source swaps must drive the decoder from the timeline.
     // Between them, the playing video drives the clock so loading a frame
     // does not create drift corrections in the middle of the shot.
-    if (!video || !clip || video.error || video.paused || video.seeking || video.readyState < 1 ||
+    if (video.error || video.paused || video.seeking || video.readyState < 2 ||
         doc !== this.rDoc || this.eTime !== time || mediaManager.revision !== this.rSources) return
     return Math.max(time, clip.start + (video.currentTime - clip.inPoint) / clipAverageSpeed(clip))
   }
 
-  private renderScaleForQuality(): number {
+  private renderScaleForQuality(adaptive: boolean): number {
     if (!this.doc) return 0.5
     const q = this.previewQuality
-    const maxDim = q === 'quarter' ? 480 : q === 'half' ? 960 : 1920
+    const preset = q === 'quarter' ? 480 : q === 'half' ? 960 : 1920
+    const maxDim = adaptive ? Math.max(256, preset * this.liveScale) : preset
     const srcMax = Math.max(this.doc.composition.width, this.doc.composition.height)
     return Math.min(1, maxDim / srcMax)
   }
 
-  syncCanvasSize(canvas: HTMLCanvasElement) {
+  syncCanvasSize(canvas: HTMLCanvasElement, adaptive = false) {
     if (!this.doc) return
-    const scale = this.renderScaleForQuality()
+    const scale = this.renderScaleForQuality(adaptive)
     const w = Math.max(2, Math.round(this.doc.composition.width * scale))
     const h = Math.max(2, Math.round(this.doc.composition.height * scale))
     if (canvas.width !== w || canvas.height !== h) {
@@ -189,6 +219,33 @@ class PlaybackEngine {
       canvas.height = h
       this.compositor.resize()
     }
+  }
+
+  private measureComposite(now: number, fps: number) {
+    const interval = now - this.lastCompositeAt
+    this.lastCompositeAt = now
+    if (interval > 500 || interval < 1000 / fps * 1.45) {
+      this.slowFrames = 0
+    } else if (++this.slowFrames >= 6) {
+      this.liveScale = Math.max(0.5, this.liveScale * 0.75)
+      this.slowFrames = 0
+    }
+  }
+
+  private selectPreviewClock(layers: Clip[], rate: number): PreviewVideo | null {
+    let first: PreviewVideo | null = null
+    let ready: PreviewVideo | null = null
+    for (const clip of layers) {
+      if (!isNativeRate(clip, rate)) continue
+      const video = mediaManager.getElement(clip)
+      if (!video || video.error || video.dataset.playBlocked === '1') continue
+      const candidate = { clip, video }
+      first ??= candidate
+      if (video.readyState < 2 || video.seeking || video.paused) continue
+      if (this.previewClock?.video === video) return candidate
+      ready ??= candidate
+    }
+    return ready ?? first
   }
 
   private ensureLoop() {
@@ -208,7 +265,8 @@ class PlaybackEngine {
     if (!doc) return
     const canvas = (this.compositor as unknown as { canvas: HTMLCanvasElement | null }).canvas
     if (!canvas) return
-    this.syncCanvasSize(canvas)
+    const mobile = this.nativePreviewHost !== null
+    this.syncCanvasSize(canvas, mobile && this.state.playing && !this.ramPlayback)
 
     const nowT = now0()
     const mediaDoc = flattenForMedia(doc)
@@ -218,12 +276,13 @@ class PlaybackEngine {
     this.validateCache(doc, canvas)
     // Give active decoders a chance to open or seek before moving the clock
     // away from the requested frame. A broken source must not stall the editor.
-    const waiting = this.state.playing && !this.cache.has(currentFrame) &&
-      [...this.nativeVideos].some(el => !el.error && el.dataset.playBlocked !== '1' && (el.seeking || el.readyState < 2))
+    const clockVideo = this.previewClock?.video ?? this.nativeVideos.values().next().value
+    const waiting = this.state.playing && !jumped && !this.cache.has(currentFrame) && !!clockVideo &&
+      !clockVideo.error && clockVideo.dataset.playBlocked !== '1' && (clockVideo.seeking || clockVideo.readyState < 2)
     if (waiting) this.bufferingSince ??= nowT
     else this.bufferingSince = null
     if (this.state.playing && (this.bufferingSince === null || nowT - this.bufferingSince > 800)) {
-      const next = this.nativeTimelineTime(doc) ?? this.state.time + dt * this.state.rate
+      const next = this.videoTimelineTime(doc) ?? this.state.time + dt * this.state.rate
       const end = this.state.outPoint ?? projectDuration(doc)
       const start = this.state.inPoint ?? 0
       if (next >= end) {
@@ -240,27 +299,29 @@ class PlaybackEngine {
     }
 
     const { playing, time, rate } = this.state
-    const nativeClip = this.nativePreviewHost && !this.ramPlayback &&
-        !this.compositor.compLutEnabled && !mediaManager.synthesisHook
-      ? nativePreviewClip(doc, time, rate)
+    const layers = mobile ? visualLayersAt(doc, time) : []
+    const nativeClips = mobile && !this.ramPlayback && !this.compositor.compLutEnabled && !mediaManager.synthesisHook
+      ? nativePreviewClips(layers, rate, this.compareMode)
       : null
     const compFrame = Math.floor(time * fps + 1e-6)
     const newFrame = compFrame !== this.rFrame
-    const dirty = (jumped && nativeClip !== null) || (playing ? newFrame : time !== this.rTime) ||
-      playing !== this.rPlaying || doc !== this.rDoc || nativeClip !== this.rNativeClip ||
+    const layersChanged = layers.length !== this.rLayers.length || layers.some((clip, i) => clip !== this.rLayers[i])
+    const dirty = jumped || layersChanged || (playing ? newFrame : time !== this.rTime) ||
+      playing !== this.rPlaying || doc !== this.rDoc || !!nativeClips !== this.rNative ||
       this.compareMode !== this.rCompare || mediaManager.revision !== this.rSources ||
       canvas.width !== this.rW || canvas.height !== this.rH
     if (dirty) this.rChanged = nowT
     const cached = this.cache.get(compFrame)
     const settling = !playing && (nowT - this.rChanged < 600 || this.seekInFlight.size > 0)
     if (dirty || settling || (waiting && nowT - this.rLast > 50) || nowT - this.rLast > 250) {
-      const previousClip = this.rNativeClip
+      const previousClock = this.previewClock
       this.rLast = nowT
       this.rFrame = compFrame
       this.rDoc = doc
       this.rTime = time
       this.rPlaying = playing
-      this.rNativeClip = nativeClip
+      this.rLayers = layers
+      this.rNative = !!nativeClips
       this.rCompare = this.compareMode
       this.rSources = mediaManager.revision
       this.rW = canvas.width
@@ -268,18 +329,20 @@ class PlaybackEngine {
       // Wire the audio graph before starting its video elements. Unmuting an
       // already-running muted video outside a user gesture can pause it on iOS.
       audioEngine.sync(mediaDoc, time, playing, this.muted, rate)
-      const decoder = nativeClip ? mediaManager.getElement(nativeClip) : null
-      const native = decoder && !decoder.error ? decoder : null
-      if (playing && jumped && nativeClip && native && native.readyState >= 1) {
-        // Even a short loop or a small jump needs a seek, not drift correction.
-        void mediaManager.seek(native, clipSourceTime(nativeClip, time - nativeClip.start), { tolerance: 0.02 })
-      }
-      const clock = native === this.nativePreviewVideo && nativeClip && previousClip &&
-        nativeClip.start === previousClip.start && nativeClip.inPoint === previousClip.inPoint &&
-        nativeClip.speed === previousClip.speed ? native : null
-      this.driveMedia(mediaDoc, time, playing, false, clock)
-      this.showNativeVideo(native)
-      if (native) {
+      this.previewClock = playing && !this.ramPlayback ? this.selectPreviewClock(layers, rate) : null
+      const clock = this.previewClock
+      const continueClock = clock && previousClock?.video === clock.video &&
+        clock.clip.start === previousClock.clip.start && clock.clip.inPoint === previousClock.clip.inPoint &&
+        clock.clip.speed === previousClock.clip.speed
+      this.driveMedia(mediaDoc, time, playing, false, mobile ? { clock: continueClock ? clock.video : null, jumped } : undefined)
+      const nativeLayers = nativeClips?.flatMap(clip => {
+        const video = mediaManager.peekElement(clip)
+        return video && !video.error ? [{ clip, video }] : []
+      }) ?? []
+      const showNative = !!nativeClips && nativeLayers.length === nativeClips.length
+      this.showNativeLayers(showNative ? nativeLayers : [], doc.composition, time)
+      if (showNative) {
+        this.lastCompositeAt = 0
         if (this.showingCache) this.leaveCachedMode()
       } else if (cached) {
         if (newFrame || !this.showingCache) {
@@ -288,7 +351,8 @@ class PlaybackEngine {
         }
       } else if (!waiting || nowT - (this.bufferingSince ?? nowT) > 800) {
         if (this.showingCache) this.leaveCachedMode()
-        this.compositor.render(doc, mediaManager, { time, bypassEffects: this.compareMode })
+        this.compositor.render(doc, mediaManager, { time, bypassEffects: this.compareMode, fastPreview: mobile, layers: mobile ? layers : undefined })
+        if (playing && mobile && !this.ramPlayback && !waiting) this.measureComposite(nowT, fps)
         // A canvas readback on every live frame is expensive on mobile.
         // The RAM button still prepares frames explicitly on either layout.
         if (this.cacheEnabled && !(playing && isMobilePreview()) && this.seekInFlight.size === 0 &&
@@ -468,7 +532,7 @@ class PlaybackEngine {
     const f0 = Math.floor(start * fps + 1e-6), f1 = Math.max(f0 + 1, Math.ceil(end * fps - 1e-6))
     this.ramBuilding = true
     this.suspended = true
-    this.showNativeVideo(null)
+    this.showNativeLayers([])
     if (this.showingCache) this.leaveCachedMode()
     try {
       for (let f = f0; f < f1; f++) {
@@ -515,7 +579,7 @@ class PlaybackEngine {
   cancelRamPreview() { this.ramBuilding = false }
 
   /** Public so the realtime export can drive the shared video elements itself. */
-  driveMedia(doc: ProjectDoc, time: number, playing: boolean, gesture = false, clock: HTMLVideoElement | null = null) {
+  driveMedia(doc: ProjectDoc, time: number, playing: boolean, gesture = false, preview?: PreviewSync) {
     const tracks = new Set(doc.tracks.filter(track => track.kind === 'video' && track.visible).map(track => track.id))
     const active = new Set<HTMLVideoElement>()
     const native = new Set<HTMLVideoElement>()
@@ -527,15 +591,16 @@ class PlaybackEngine {
       if (gesture) delete el.dataset.playBlocked
       const sourceTime = clipSourceTime(clip, time - clip.start)
       const rate = clipAverageSpeed(clip) * this.state.rate
-      const nativeRate = !clip.timeRemap && !clip.reverse && rate >= 0.25 && rate <= 4
+      const nativeRate = isNativeRate(clip, this.state.rate)
       if (playing && nativeRate && el.dataset.playBlocked !== '1') {
         native.add(el)
-        if (el === clock && !el.paused) {
+        if (preview?.jumped && el.readyState >= 1) void mediaManager.seek(el, sourceTime, { tolerance: 0.02 })
+        if (el === preview?.clock && !el.paused) {
           // This decoder already drives the timeline. Re-seeking it to a
           // predicted time would flush frames and cut audio while it catches up.
           if (Math.abs(el.playbackRate - rate) > 0.004) { try { el.playbackRate = rate } catch { } }
         } else {
-          void mediaManager.playAt(el, sourceTime, rate)
+          void mediaManager.playAt(el, sourceTime, rate, !!preview)
         }
       } else {
         mediaManager.pause(el)
@@ -561,6 +626,8 @@ class PlaybackEngine {
     const end = this.state.outPoint ?? projectDuration(doc)
     if (this.state.time >= end || this.state.time < start) this.state.time = start
     this.state.playing = true
+    this.previewClock = null
+    this.resetLiveScale()
     this.lastFrameTime = 0
     this.bufferingSince = null
     // Keep the first native play() and Web Audio resume() in the tap handler.
@@ -575,6 +642,7 @@ class PlaybackEngine {
     this.state.playing = false
     this.ramPlayback = false
     this.bufferingSince = null
+    this.previewClock = null
     audioEngine.stopAll()
     mediaManager.pauseAll()
     this.nativeVideos.clear()
@@ -616,11 +684,18 @@ class PlaybackEngine {
 
   setQuality(q: 'quarter' | 'half' | 'full') {
     this.previewQuality = q
+    this.resetLiveScale()
     const canvas = (this.compositor as unknown as { canvas: HTMLCanvasElement | null }).canvas
     if (canvas && this.doc) {
       this.syncCanvasSize(canvas)
       this.compositor.resize()
     }
+  }
+
+  private resetLiveScale() {
+    this.liveScale = 1
+    this.slowFrames = 0
+    this.lastCompositeAt = 0
   }
 
   toggleCompare(): boolean {
@@ -638,7 +713,10 @@ class PlaybackEngine {
     if (this.doc && this.state.playing && !this.suspended) {
       const mediaDoc = flattenForMedia(this.doc)
       audioEngine.sync(mediaDoc, this.state.time, true, this.muted, this.state.rate, true)
-      if (!this.muted) this.driveMedia(mediaDoc, this.state.time, true, true)
+      if (!this.muted) {
+        const preview = this.nativePreviewHost ? { clock: this.previewClock?.video ?? null } : undefined
+        this.driveMedia(mediaDoc, this.state.time, true, true, preview)
+      }
     }
     this.rDoc = null
     return this.muted
@@ -647,32 +725,36 @@ class PlaybackEngine {
   dispose() {
     if (this.rafId) cancelAnimationFrame(this.rafId)
     this.rafId = 0
-    this.showNativeVideo(null)
+    this.showNativeLayers([])
     audioEngine.dispose()
     mediaManager.dispose()
     this.compositor.disposeAllTextures()
   }
 }
 
-/** Only use direct video when the compositor would draw the same fitted frame. */
-function nativePreviewClip(doc: ProjectDoc, time: number, rate: number): VideoClip | null {
-  if (doc.clips.some(c => c.solo && !c.hidden && c.kind !== 'audio')) return null
-  let video: VideoClip | null = null
-  for (const clip of doc.clips) {
-    if (clip.hidden || time < clip.start - 1e-6 || time >= clip.start + clip.duration - 1e-6) continue
-    if (!doc.tracks.some(t => t.id === clip.trackId && t.visible && t.kind !== 'audio')) continue
-    if (video || clip.kind !== 'video') return null
-    video = clip
+function isNativeRate(clip: Clip, rate: number): clip is VideoClip {
+  const effectiveRate = clipAverageSpeed(clip) * rate
+  return clip.kind === 'video' && !clip.timeRemap && !clip.reverse && effectiveRate >= 0.25 && effectiveRate <= 4
+}
+
+/** Only use native layers when CSS can compose the same pictures as WebGL. */
+function nativePreviewClips(layers: Clip[], rate: number, bypass: boolean): VideoClip[] | null {
+  const clips: VideoClip[] = []
+  const decoders = new Set<string>()
+  for (const clip of layers) {
+    if (clip.kind === 'null' || clip.kind === 'camera' || clip.kind === 'audio') continue
+    if (!isNativeRate(clip, rate) || clip.blendMode !== 'normal' || clip.mask || clip.trackMatte ||
+        clip.parentId || clip.threeD || clip.anchorX !== 0 || clip.anchorY !== 0 ||
+        clip.keyframes.some(k => k.property === 'anchorX' || k.property === 'anchorY') ||
+        clip.expressions?.anchor || (!bypass && clip.motionBlur) ||
+        clip.effects.some(e => e.enabled && (!bypass || e.type === 'posterize_time'))) return null
+    // One native element cannot be painted at two transforms simultaneously.
+    const decoder = `${clip.assetId}:${mediaManager.decoderKey(clip)}`
+    if (decoders.has(decoder)) return null
+    decoders.add(decoder)
+    clips.push(clip)
   }
-  if (!video) return null
-  const speed = clipAverageSpeed(video) * rate
-  if (video.timeRemap || video.reverse || speed < 0.25 || speed > 4 ||
-      video.blendMode !== 'normal' || video.mask || video.trackMatte || video.parentId ||
-      video.threeD || video.motionBlur || video.effects.some(e => e.enabled) ||
-      video.keyframes.length || Object.keys(video.expressions ?? {}).length ||
-      video.x !== 0 || video.y !== 0 || video.scale !== 1 || video.rotation !== 0 ||
-      video.anchorX !== 0 || video.anchorY !== 0 || video.opacity !== 1) return null
-  return video
+  return clips.length ? clips : null
 }
 
 function isMobilePreview(): boolean {

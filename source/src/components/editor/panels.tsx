@@ -5,7 +5,7 @@
 import { OfxSection } from './OfxSection'
 import { useEffect, useRef, useState } from 'react'
 import type { AssetMeta, VideoClip, AudioClip, TextClip } from '@/lib/engine/types'
-import { uid, makeClipBase } from '@/lib/engine/types'
+import { uid, makeClipBase, resolveVideoTrack } from '@/lib/engine/types'
 import { useEditorStore } from '@/lib/store/editorStore'
 import { mediaManager, importMediaFile } from '@/lib/media/mediaManager'
 import { generateLocalProxy } from '@/lib/media/proxy'
@@ -59,33 +59,33 @@ export function AssetsPanel() {
 
   const addToTimeline = (asset: AssetMeta) => {
     let newClipId: string | null = null
+    const start = playbackEngine.currentTime
+    const duration = asset.kind === 'image' ? 5 : Math.max(0.5, asset.duration)
     mutate(d => {
       if (asset.kind === 'audio') {
         const track = d.tracks.find(t => t.kind === 'audio' && !t.locked) ?? d.tracks[d.tracks.length - 1]
         if (!track) return
         newClipId = uid('clip')
         d.clips.push({
-          ...makeClipBase(track.id, asset.name.slice(0, 28), playbackEngine.currentTime, Math.max(0.5, asset.duration)),
+          ...makeClipBase(track.id, asset.name.slice(0, 28), start, duration),
           id: newClipId, kind: 'audio',
           assetId: asset.id, inPoint: 0, fadeIn: 0, fadeOut: 0, volume: 1,
         })
       } else if (asset.kind === 'image') {
         // Real image layer: rendered by the WebGL compositor with the full
         // transform / opacity / blend / keyframes / mask / effects pipeline.
-        const track = d.tracks.find(t => t.kind === 'video' && !t.locked)
-        if (!track) return
+        const track = resolveVideoTrack(d, start, duration)
         newClipId = uid('clip')
         d.clips.push({
-          ...makeClipBase(track.id, asset.name.slice(0, 28), playbackEngine.currentTime, 5),
+          ...makeClipBase(track.id, asset.name.slice(0, 28), start, duration),
           id: newClipId, kind: 'image',
           assetId: asset.id,
         })
       } else {
-        const track = d.tracks.find(t => t.kind === 'video' && !t.locked)
-        if (!track) return
+        const track = resolveVideoTrack(d, start, duration)
         newClipId = uid('clip')
         d.clips.push({
-          ...makeClipBase(track.id, asset.name.slice(0, 28), playbackEngine.currentTime, Math.max(0.5, asset.duration)),
+          ...makeClipBase(track.id, asset.name.slice(0, 28), start, duration),
           id: newClipId, kind: 'video',
           assetId: asset.id, inPoint: 0, tracking: null, trackingTarget: null,
         })

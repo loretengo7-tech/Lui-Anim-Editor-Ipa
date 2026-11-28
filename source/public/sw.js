@@ -12,7 +12,7 @@
  */
 const BASE = new URL(self.registration.scope).pathname.replace(/\/$/, '')
 const CACHE_PREFIX = `anime-studio-mobile:${BASE}:`
-const CACHE_VERSION = `${CACHE_PREFIX}v1`
+const CACHE_VERSION = `${CACHE_PREFIX}v2`
 
 const SHELL = [
   `${BASE}/`,

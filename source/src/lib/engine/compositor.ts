@@ -14,7 +14,7 @@
 import type { Precomp, PrecompClip } from './types'
 import type { Clip, ProjectDoc, VideoClip, TextClip, AdjustmentClip, ImageClip, SolidClip, ShapeClip, CameraClip, CameraSettings, Composition, BlendMode, EffectInstance, Mask, MaskPoint, TrackMatte } from './types'
 import { evalProperty, evalEffectParam, setExpressionFps } from './keyframes'
-import { evalMaskPoints } from './types'
+import { evalMaskPoints, visualLayersAt } from './types'
 import { clipSourceTime } from './speed'
 import { EFFECT_MAP } from './effects'
 import { getPluginShaderChunk, pluginSelectionIndex, sanitizeParamKey, onPluginsChanged } from './plugins'
@@ -54,6 +54,9 @@ export interface RenderOptions {
   maxLayer?: number
   /** Internal: render a single matte source into the ping-pong target without blitting. */
   mattePass?: boolean
+  /** Playback can use fixed-function blending for plain layers. Export keeps its full path. */
+  fastPreview?: boolean
+  layers?: Clip[]
 }
 
 const VERT_SRC = `
@@ -1043,6 +1046,17 @@ const BLEND_INDEX: Record<BlendMode, number> = {
   normal: 0, add: 1, screen: 2, multiply: 3, overlay: 4, lighten: 5, difference: 6,
 }
 
+const PLAIN_LAYER_FRAG = `
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_opacity;
+void main() {
+  vec4 color = texture2D(u_tex, v_uv);
+  gl_FragColor = vec4(color.rgb, color.a * u_opacity);
+}
+`
+
 function mat3Identity(): number[] { return [1, 0, 0, 0, 1, 0, 0, 0, 1] }
 function mat3Mul(a: number[], b: number[]): number[] {
   const o = new Array(9).fill(0)
@@ -1423,12 +1437,21 @@ export class Compositor {
   }
   private uniformLocs: Record<string, WebGLUniformLocation | null> = {}
   private blitLocs: Record<string, WebGLUniformLocation | null> = {}
+  private plainLayer: {
+    program: WebGLProgram
+    matrix: WebGLUniformLocation | null
+    opacity: WebGLUniformLocation | null
+    tex: WebGLUniformLocation | null
+  } | null = null
   private pp: PingPong[] = []
   private ppIndex = 0
   private prevTex: WebGLTexture | null = null
   private prevSize = ''
   private prevSizeTex: WebGLTexture | null = null
   private texCache = new Map<string, { tex: WebGLTexture; src: TextureSource; w: number; h: number }>()
+  private previewVideoKeys = new WeakMap<HTMLVideoElement, string>()
+  private previewClipKeys = new Map<string, string>()
+  private previewVideoSerial = 0
   private bridgeChecked = new WeakSet<HTMLVideoElement>()
   private bridgeElements = new WeakSet<HTMLVideoElement>()
   private bridgeCanvases = new WeakMap<HTMLVideoElement, HTMLCanvasElement>()
@@ -1458,6 +1481,7 @@ export class Compositor {
     const gl = this.gl
     this.buildMainProgram()
     this.blitProg = this.buildProgram(VERT_SRC, BLIT_FRAG)
+    this.plainLayer = null
     // rebuild when plugin set changes (AE-style plugin hot-load)
     onPluginsChanged(() => this.refreshProgram())
     // quad
@@ -1769,6 +1793,7 @@ export class Compositor {
 
   disposeAllTextures() {
     if (!this.gl) return
+    this.previewClipKeys.clear()
     for (const [k] of this.texCache) this.disposeTexture(k)
     if (this.prevTex) { this.gl.deleteTexture(this.prevTex); this.prevTex = null }
   }
@@ -1779,9 +1804,27 @@ export class Compositor {
    */
   trimUnusedTextures(activeClipIds: Set<string>) {
     if (!this.gl) return
+    for (const [clipId, key] of this.previewClipKeys) {
+      if (activeClipIds.has(clipId)) activeClipIds.add(key)
+      else this.previewClipKeys.delete(clipId)
+    }
     for (const key of [...this.texCache.keys()]) {
       if (!activeClipIds.has(key)) this.disposeTexture(key)
     }
+  }
+
+  private previewTextureKey(clipId: string, src: TextureSource): string {
+    if (!(src instanceof HTMLVideoElement)) {
+      this.previewClipKeys.delete(clipId)
+      return clipId
+    }
+    let key = this.previewVideoKeys.get(src)
+    if (!key) {
+      key = `preview-video-${++this.previewVideoSerial}`
+      this.previewVideoKeys.set(src, key)
+    }
+    this.previewClipKeys.set(clipId, key)
+    return key
   }
 
   /** Capture the current composite into the prev (trails) texture. */
@@ -1828,23 +1871,7 @@ export class Compositor {
     const comp = doc.composition
     const rw = W, rh = H // render resolution equals canvas size set by caller
 
-    // Visual draw order: tracks array is top→bottom; render bottom→top.
-    const drawTracks = [...doc.tracks].reverse().filter(t => t.kind !== 'audio' && t.visible)
-    const drawClips: { clip: Clip; order: number }[] = []
-    // AE solo switch: when any visual layer is soloed only soloed layers draw
-    // (cameras keep driving the 3D view, like AE).
-    const anySolo = doc.clips.some(c => c.solo && !c.hidden && c.kind !== 'audio')
-    for (let ti = 0; ti < drawTracks.length; ti++) {
-      const t = drawTracks[ti]
-      for (const c of doc.clips) {
-        if (c.hidden) continue
-        if (anySolo && !c.solo && c.kind !== 'camera') continue
-        if (c.trackId === t.id && time >= c.start - 1e-6 && time < c.start + c.duration - 1e-6) {
-          drawClips.push({ clip: c, order: ti })
-        }
-      }
-    }
-    drawClips.sort((a, b) => a.order - b.order)
+    const drawClips = opts.layers ?? visualLayersAt(doc, time)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.pp[this.ppIndex].fbo)
     const bg = hexToRgb(comp.background)
@@ -1886,7 +1913,7 @@ export class Compositor {
     let activeCam: CamState | null = null
     let activeCamSettings: CameraSettings | null = null
     if (!opts.mattePass) {
-      for (const { clip } of drawClips) {
+      for (const clip of drawClips) {
         if (clip.kind !== 'camera') continue
         const cc = clip as CameraClip
         const lt = time - clip.start
@@ -1910,7 +1937,7 @@ export class Compositor {
     const matteModeById = new Map<string, number>()
     const MATTE_MODE: Record<TrackMatte['mode'], number> = { alpha: 1, alphaInv: 2, luma: 3, lumaInv: 4 }
     if (!opts.mattePass) {
-      for (const { clip } of drawClips) {
+      for (const clip of drawClips) {
         if (!clip.trackMatte) continue
         const srcClip = doc.clips.find(c => c.id === clip.trackMatte!.sourceClipId)
         if (!srcClip) continue
@@ -1919,7 +1946,7 @@ export class Compositor {
       }
     }
 
-    for (const { clip } of drawClips) {
+    for (const clip of drawClips) {
       const localTime = time - clip.start
       if (clip.kind === 'adjustment') {
         // Re-process composite of all layers below through this layer's effect chain
@@ -1948,7 +1975,8 @@ export class Compositor {
           // FIX (flicker): while an element re-buffers / seeks (readyState < 2)
           // keep showing its last uploaded frame instead of dropping the layer
           // (that was the black frame alternating with real frames).
-          const last = this.texCache.get(clip.id)
+          const key = opts.fastPreview ? this.previewClipKeys.get(clip.id) ?? clip.id : clip.id
+          const last = this.texCache.get(key)
           if (last && last.w > 0 && last.h > 0) { held = last; src = last.src; srcW = last.w; srcH = last.h }
         }
       } else if (clip.kind === 'image') {
@@ -2115,6 +2143,24 @@ export class Compositor {
       // nothing to draw yet (video not ready, no frames) — skip layer
       if (!src || srcW === 0 || srcH === 0) continue
       drewCount++
+      // Duplicates that share a decoder may have different transforms/effects,
+      // but they have identical source pixels. Upload those pixels just once.
+      const textureKey = opts.fastPreview && !held ? this.previewTextureKey(clip.id, src) : clip.id
+
+      // Straight alpha blending requires neither a backdrop copy nor the
+      // effect shader. Keep masks, 3D and effects on their normal path.
+      if (opts.fastPreview && !opts.mattePass && clip.blendMode === 'normal' &&
+          !clip.mask && !clip.trackMatte && !clip.threeD &&
+          u.opacity >= 0 && u.opacity <= 1 &&
+          (!efOn || (!clip.motionBlur && !clip.effects.some(e => e.enabled)))) {
+        gl.activeTexture(gl.TEXTURE0)
+        const texture = held ?? this.getOrCreateTexture(textureKey, src)
+        if (texture) {
+          this.drawPlainLayer(texture.tex, m, u.opacity, rw, rh)
+          texOkCount++
+        }
+        continue
+      }
 
       // track matte source → dedicated pass, then bind as u_matte
       const matteMode = matteModeById.get(clip.id) ?? 0
@@ -2130,7 +2176,7 @@ export class Compositor {
       // Studio FX pack: multi-pass effects processed on the layer texture first
       let fxTex: WebGLTexture | null = null
       if (src && efOn && FxChain.wants(clip.effects)) {
-        const t0 = held ?? this.getOrCreateTexture(clip.id, src)
+        const t0 = held ?? this.getOrCreateTexture(textureKey, src)
         if (t0) {
           this.fx ??= new FxChain(gl as WebGLRenderingContext)
           let matte: WebGLTexture | null = null
@@ -2166,7 +2212,7 @@ export class Compositor {
       if (fxTex) {
         gl.bindTexture(gl.TEXTURE_2D, fxTex)
       } else if (src) {
-        const t = held ?? this.getOrCreateTexture(clip.id, src)
+        const t = held ?? this.getOrCreateTexture(textureKey, src)
         if (t) gl.bindTexture(gl.TEXTURE_2D, t.tex)
         else u.hasTex = 0
       } else {
@@ -2206,7 +2252,7 @@ export class Compositor {
     this.lastRenderStats = { layers: drawClips.length, drew: drewCount, texOk: texOkCount }
 
     // Trails/echo snapshot after full composite
-    if (efOn && !opts.mattePass && drawClips.some(({ clip }) => clip.effects.some(e => e.enabled && (e.type === 'motion_trails' || e.type === 'motion_echo')))) {
+    if (efOn && !opts.mattePass && drawClips.some(clip => clip.effects.some(e => e.enabled && (e.type === 'motion_trails' || e.type === 'motion_echo')))) {
       this.snapshotPrev()
     }
 
@@ -2237,6 +2283,45 @@ export class Compositor {
     gl.uniformMatrix3fv(this.blitLoc('u_matrix'), false, new Float32Array(ident))
     gl.uniform1f(this.blitLoc('u_flipY'), 0)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  private drawPlainLayer(texture: WebGLTexture, matrix: number[], opacity: number, w: number, h: number) {
+    const gl = this.gl!
+    if (!this.plainLayer) {
+      const program = this.buildProgram(VERT_SRC, PLAIN_LAYER_FRAG)
+      this.plainLayer = {
+        program,
+        matrix: gl.getUniformLocation(program, 'u_matrix'),
+        opacity: gl.getUniformLocation(program, 'u_opacity'),
+        tex: gl.getUniformLocation(program, 'u_tex'),
+      }
+    }
+    const pass = this.plainLayer
+    this.bindQuad(pass.program)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pp[this.ppIndex].fbo)
+    gl.viewport(0, 0, w, h)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, texture)
+    gl.uniform1i(pass.tex, 0)
+    gl.uniformMatrix3fv(pass.matrix, false, new Float32Array(matrix))
+    gl.uniform1f(pass.opacity, opacity)
+    gl.enable(gl.BLEND)
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.disable(gl.BLEND)
+    this.bindQuad(this.prog!)
+  }
+
+  private bindQuad(program: WebGLProgram) {
+    const gl = this.gl!
+    gl.useProgram(program)
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO)
+    const pos = gl.getAttribLocation(program, 'a_pos')
+    const uv = gl.getAttribLocation(program, 'a_uv')
+    gl.enableVertexAttribArray(pos)
+    gl.enableVertexAttribArray(uv)
+    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 16, 0)
+    gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, 16, 8)
   }
 
   /**

@@ -539,6 +539,50 @@ export function projectDuration(doc: ProjectDoc): number {
   return end
 }
 
+/** Add a video track above the existing video stack. */
+export function addVideoTrack(doc: ProjectDoc): Track {
+  const videoTracks = doc.tracks.filter(track => track.kind === 'video')
+  const highestNumber = videoTracks.reduce((n, track) => {
+    const match = /^Video (\d+)$/.exec(track.name)
+    return match ? Math.max(n, Number(match[1])) : n
+  }, videoTracks.length)
+  const track: Track = {
+    id: uid('track'), kind: 'video', name: `Video ${highestNumber + 1}`,
+    locked: false, visible: true, muted: false, height: 64,
+  }
+  const index = videoTracks.length
+    ? doc.tracks.indexOf(videoTracks[0])
+    : doc.tracks.findIndex(t => t.kind !== 'text')
+  doc.tracks.splice(index < 0 ? doc.tracks.length : index, 0, track)
+  return track
+}
+
+/** Reuse a free track above the overlaps, or create one for the new layer. */
+export function resolveVideoTrack(doc: ProjectDoc, start: number, duration: number): Track {
+  const occupied = new Set(doc.clips.filter(c =>
+    start < c.start + c.duration && c.start < start + duration
+  ).map(c => c.trackId))
+  let free: Track | undefined
+  for (const track of doc.tracks) {
+    if (track.kind !== 'video') continue
+    if (occupied.has(track.id)) break
+    if (track.visible && !track.locked) free = track
+  }
+  return free ?? addVideoTrack(doc)
+}
+
+/** The visual order shared by native playback and the compositor. */
+export function visualLayersAt(doc: ProjectDoc, time: number): Clip[] {
+  const order = new Map(doc.tracks.flatMap((track, index) => track.visible && track.kind !== 'audio'
+    ? [[track.id, index] as const]
+    : []))
+  const solo = doc.clips.some(clip => clip.solo && !clip.hidden && clip.kind !== 'audio')
+  return doc.clips.filter(clip => !clip.hidden && order.has(clip.trackId) &&
+    (!solo || clip.solo || clip.kind === 'camera') &&
+    time >= clip.start - 1e-6 && time < clip.start + clip.duration - 1e-6
+  ).sort((a, b) => order.get(b.trackId)! - order.get(a.trackId)!)
+}
+
 /** Common defaults every new layer starts with (AE-like neutral transform). */
 export function makeClipBase(trackId: string, name: string, start: number, duration: number): Omit<ClipBase, 'kind'> {
   return {
